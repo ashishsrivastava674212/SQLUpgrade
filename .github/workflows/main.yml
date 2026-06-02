@@ -1,0 +1,187 @@
+name: SQL Server Upgrade - Single Node
+
+# ============================================================
+# TRIGGER: Manual dispatch only.
+# You fill in the node details at run time.
+# Run this workflow once per node (secondary 1, secondary 2,
+# then primary after failover).
+# ============================================================
+on:
+  workflow_dispatch:
+    inputs:
+      server:
+        description: "Server hostname to upgrade (e.g. DVEUW2GP01DBS01)"
+        required: true
+        type: string
+      instance:
+        description: "SQL instance name with server prefix (e.g. DVEUW2GP01DBS01\\DVEUW2GP01DB)"
+        required: true
+        type: string
+      primary_server:
+        description: "Current AG primary server (for replica queries)"
+        required: true
+        type: string
+      setup_path:
+        description: "Path to setup.exe on target server (e.g. C:\\Emis\\SQL2022\\setup.exe)"
+        required: true
+        default: "C:\\Emis\\SQL2022\\setup.exe"
+        type: string
+      cu_installer:
+        description: "Path to CU .exe on target server"
+        required: true
+        default: "C:\\Emis\\SQL2022\\sqlserver2022-kb5072936-x64.exe"
+        type: string
+      reboot_before_cu:
+        description: "Reboot server before CU installation?"
+        required: true
+        default: "true"
+        type: choice
+        options: ["true", "false"]
+      skip_final_reboot:
+        description: "Skip final reboot (Stage 4)?"
+        required: true
+        default: "false"
+        type: choice
+        options: ["true", "false"]
+      debug_logging:
+        description: "Enable debug logging?"
+        required: false
+        default: "false"
+        type: choice
+        options: ["true", "false"]
+
+# ============================================================
+# SECRETS REQUIRED (set in repo Settings → Secrets):
+#   SQL_SVC_USERNAME  — domain\username for WinRM / CredSSP
+#   SQL_SVC_PASSWORD  — password for above account
+# ============================================================
+
+jobs:
+
+  # ----------------------------------------------------------
+  # STAGE 1 — Configure AG replicas + validate
+  # Pauses automatically after this job completes.
+  # A human reviews the log, then approves the
+  # "sql-upgrade-pre-check" environment to release Stage 2.
+  # ----------------------------------------------------------
+  stage1_configure_and_validate:
+    name: "Stage 1 — Configure Replicas & Validate"
+    runs-on: [self-hosted, windows, sql-upgrade]
+    environment: sql-upgrade-start          # only needs approval to START the whole run
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Stage 1 — Configure AG and Validate
+        shell: pwsh
+        env:
+          SERVER:         ${{ github.event.inputs.server }}
+          INSTANCE:       ${{ github.event.inputs.instance }}
+          PRIMARY_SERVER: ${{ github.event.inputs.primary_server }}
+          DEBUG_LOGGING:  ${{ github.event.inputs.debug_logging }}
+        run: |
+          Import-Module -Name "${{ github.workspace }}\scripts\SQLUpgradeModule-CI.psm1" -Force
+          Invoke-Stage1-ConfigureAndValidate `
+            -Server        $env:SERVER `
+            -Instance      $env:INSTANCE `
+            -PrimaryServer $env:PRIMARY_SERVER `
+            -DebugLogging  ($env:DEBUG_LOGGING -eq 'true')
+
+  # ----------------------------------------------------------
+  # STAGE 2 — Run SQL Server upgrade
+  # Blocked by the "sql-upgrade-pre-check" environment.
+  # Only runs after a human approves in GitHub UI.
+  # ----------------------------------------------------------
+  stage2_run_upgrade:
+    name: "Stage 2 — Run SQL Upgrade"
+    needs: stage1_configure_and_validate
+    runs-on: [self-hosted, windows, sql-upgrade]
+    environment: sql-upgrade-pre-check     # ← HUMAN APPROVES HERE
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Stage 2 — Run SQL Server Upgrade
+        shell: pwsh
+        env:
+          SERVER:         ${{ github.event.inputs.server }}
+          INSTANCE:       ${{ github.event.inputs.instance }}
+          PRIMARY_SERVER: ${{ github.event.inputs.primary_server }}
+          SETUP_PATH:     ${{ github.event.inputs.setup_path }}
+          DEBUG_LOGGING:  ${{ github.event.inputs.debug_logging }}
+          SVC_USERNAME:   ${{ secrets.SQL_SVC_USERNAME }}
+          SVC_PASSWORD:   ${{ secrets.SQL_SVC_PASSWORD }}
+        run: |
+          Import-Module -Name "${{ github.workspace }}\scripts\SQLUpgradeModule-CI.psm1" -Force
+          Invoke-Stage2-RunUpgrade `
+            -Server        $env:SERVER `
+            -Instance      $env:INSTANCE `
+            -PrimaryServer $env:PRIMARY_SERVER `
+            -SetupPath     $env:SETUP_PATH `
+            -SvcUsername   $env:SVC_USERNAME `
+            -SvcPassword   $env:SVC_PASSWORD `
+            -DebugLogging  ($env:DEBUG_LOGGING -eq 'true')
+
+  # ----------------------------------------------------------
+  # STAGE 3 — Install Cumulative Update
+  # Blocked by "sql-upgrade-post-upgrade" environment.
+  # Human checks upgrade logs/version before approving.
+  # ----------------------------------------------------------
+  stage3_install_cu:
+    name: "Stage 3 — Install CU"
+    needs: stage2_run_upgrade
+    runs-on: [self-hosted, windows, sql-upgrade]
+    environment: sql-upgrade-post-upgrade  # ← HUMAN APPROVES HERE
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Stage 3 — Install Cumulative Update
+        shell: pwsh
+        env:
+          SERVER:           ${{ github.event.inputs.server }}
+          INSTANCE:         ${{ github.event.inputs.instance }}
+          PRIMARY_SERVER:   ${{ github.event.inputs.primary_server }}
+          CU_INSTALLER:     ${{ github.event.inputs.cu_installer }}
+          REBOOT_BEFORE_CU: ${{ github.event.inputs.reboot_before_cu }}
+          DEBUG_LOGGING:    ${{ github.event.inputs.debug_logging }}
+          SVC_USERNAME:     ${{ secrets.SQL_SVC_USERNAME }}
+          SVC_PASSWORD:     ${{ secrets.SQL_SVC_PASSWORD }}
+        run: |
+          Import-Module -Name "${{ github.workspace }}\scripts\SQLUpgradeModule-CI.psm1" -Force
+          Invoke-Stage3-InstallCU `
+            -Server         $env:SERVER `
+            -Instance       $env:INSTANCE `
+            -PrimaryServer  $env:PRIMARY_SERVER `
+            -CUInstaller    $env:CU_INSTALLER `
+            -SvcUsername    $env:SVC_USERNAME `
+            -SvcPassword    $env:SVC_PASSWORD `
+            -RebootBeforeCU ($env:REBOOT_BEFORE_CU -eq 'true') `
+            -DebugLogging   ($env:DEBUG_LOGGING -eq 'true')
+
+  # ----------------------------------------------------------
+  # STAGE 4 — Final reboot + disable CredSSP
+  # Blocked by "sql-upgrade-pre-reboot" environment.
+  # Human checks CU version and replica health before approving.
+  # ----------------------------------------------------------
+  stage4_final_reboot:
+    name: "Stage 4 — Final Reboot & Cleanup"
+    needs: stage3_install_cu
+    runs-on: [self-hosted, windows, sql-upgrade]
+    environment: sql-upgrade-pre-reboot    # ← HUMAN APPROVES HERE
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Stage 4 — Final Reboot and Disable CredSSP
+        shell: pwsh
+        env:
+          SERVER:        ${{ github.event.inputs.server }}
+          SKIP_REBOOT:   ${{ github.event.inputs.skip_final_reboot }}
+          DEBUG_LOGGING: ${{ github.event.inputs.debug_logging }}
+        run: |
+          Import-Module -Name "${{ github.workspace }}\scripts\SQLUpgradeModule-CI.psm1" -Force
+          Invoke-Stage4-FinalRebootAndCleanup `
+            -Server       $env:SERVER `
+            -SkipReboot   ($env:SKIP_REBOOT -eq 'true') `
+            -DebugLogging ($env:DEBUG_LOGGING -eq 'true')
